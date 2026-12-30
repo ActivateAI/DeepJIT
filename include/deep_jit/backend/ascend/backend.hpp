@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -33,9 +34,14 @@ public:
         std::string version;
         std::filesystem::path linker_path;
         std::string linker_version;
+        std::string tensor_api_signature;
 
         [[nodiscard]] std::string get_hash() const {
-            return hash::FNV1a().update(version).update(linker_version).get_hex_digest();
+            hash::FNV1a value;
+            value.update(version).update(linker_version);
+            if (not tensor_api_signature.empty())
+                value.update(tensor_api_signature);
+            return value.get_hex_digest();
         }
 
         [[nodiscard]] json to_json() const {
@@ -44,6 +50,7 @@ public:
                 {"version", version},
                 {"linker_path", linker_path.string()},
                 {"linker_version", linker_version},
+                {"tensor_api_signature", tensor_api_signature},
             };
         }
     };
@@ -52,6 +59,7 @@ public:
         std::filesystem::path bisheng;
         std::filesystem::path ld_lld;
         std::filesystem::path asc_devkit_include;
+        std::filesystem::path tensor_api_include;
     };
 
     Toolkit toolkit;
@@ -62,12 +70,30 @@ public:
         : toolkit(find_ascend_toolkit()),
           compiler_info(get_compiler_info()) {}
 
+    // The parser tracks project headers only. Fingerprint the optional external
+    // Tensor API once at backend initialization, never at kernel launch.
+    static std::string tensor_api_signature(const std::filesystem::path& include) {
+        if (include.empty())
+            return {};
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(include))
+            if (entry.is_regular_file())
+                files.push_back(entry.path());
+        std::sort(files.begin(), files.end());
+        hash::FNV1a digest;
+        digest.update(std::filesystem::canonical(include).string());
+        for (const auto& file : files)
+            digest.update(file.lexically_relative(include).string()).update(read_bytes(file));
+        return digest.get_hex_digest();
+    }
+
     [[nodiscard]] CompilerInfo get_compiler_info() const {
         return {
             .path = toolkit.bisheng,
             .version = call_external_command(toolkit.bisheng.string() + " --version"),
             .linker_path = toolkit.ld_lld,
             .linker_version = call_external_command(toolkit.ld_lld.string() + " --version"),
+            .tensor_api_signature = tensor_api_signature(toolkit.tensor_api_include),
         };
     }
 
@@ -102,6 +128,10 @@ public:
         for (const auto& include_dir: config.include_dirs)
             base_bisheng_args.emplace_back("-I" + include_dir.string());
         base_bisheng_args.emplace_back("-I" + toolkit.asc_devkit_include.string());
+        // Some CANN layouts ship the Tensor API outside of the AscendC SDK.
+        // Keep project headers first and avoid filesystem probes per compilation.
+        if (not aicpu and not toolkit.tensor_api_include.empty())
+            base_bisheng_args.emplace_back("-I" + toolkit.tensor_api_include.string());
         if (aicpu) {
             // HCOMM's ABI headers require AscendC SDK include directories.
             const auto asc_include = toolkit.asc_devkit_include.parent_path();
@@ -199,10 +229,12 @@ public:
         const auto asc_devkit_include = home_path / "aarch64-linux/asc/include/adv_api";
         DJ_HOST_ASSERT(std::filesystem::is_directory(asc_devkit_include),
                        "Ascend adv_api include directory was not found: {}", asc_devkit_include.string());
+        const auto tensor_api = home_path / "opp/built-in/op_impl/ai_core/tbe/impl/ops_nn/ascendc/common/tensor_api/include";
         return {
             .bisheng = bisheng,
             .ld_lld = ld_lld,
             .asc_devkit_include = asc_devkit_include,
+            .tensor_api_include = std::filesystem::is_directory(tensor_api) ? tensor_api : std::filesystem::path{},
         };
     }
 };
